@@ -1,0 +1,502 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Freya's Pharaoh Fortune</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=VT323&display=swap');
+        
+        body {
+            background-color: #111;
+            color: #fff;
+            font-family: 'VT323', monospace;
+            margin: 0;
+            overflow: hidden;
+            touch-action: none;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            min-height: 100vh;
+        }
+        canvas {
+            image-rendering: pixelated;
+            display: block;
+            margin: 0 auto;
+            max-width: 95vw;
+            max-height: 60vh;
+            border: 6px solid #fde047;
+            background-color: #000;
+        }
+        .ui-panel {
+            text-align: center;
+            padding: 10px;
+            color: #fde047;
+            text-shadow: 2px 2px #92400e;
+            font-size: 1.5rem; 
+            letter-spacing: 1px;
+        }
+        .controls {
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 8px;
+            width: 160px;
+            margin: 10px auto;
+        }
+        .btn {
+            background: #333;
+            border: 2px solid #fde047;
+            color: #fff;
+            padding: 12px;
+            text-align: center;
+            user-select: none;
+            cursor: pointer;
+            border-radius: 8px;
+            font-size: 1.8rem;
+        }
+        .btn:active { background: #555; transform: scale(0.95); }
+        .hidden { display: none !important; }
+
+        #overlay {
+            position: fixed;
+            inset: 0;
+            background: rgba(0,0,0,0.9);
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            z-index: 100;
+            text-align: center;
+            padding: 20px;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="overlay">
+        <h1 id="overlay-title" class="text-4xl md:text-6xl mb-4 text-yellow-400">FREYA'S PHARAOH FORTUNE</h1>
+        <p id="overlay-msg" class="mb-8 text-xl leading-relaxed text-white">
+            WALK AROUND TOMBS TO REVEAL TREASURE!<br>
+            COLLECT THE ANKH KEY TO ESCAPE.<br>
+            SPEED: RELAXED
+        </p>
+        <button id="start-btn" class="bg-yellow-500 hover:bg-yellow-400 text-black px-10 py-4 text-2xl font-bold rounded-lg border-b-4 border-yellow-700 active:border-b-0">START ADVENTURE</button>
+    </div>
+
+    <div id="game-container">
+        <div class="ui-panel">
+            <span id="score-display">SCORE: 0000</span> | <span id="lives-display">LIVES: 3</span> | <span id="level-display">LVL: 1</span>
+        </div>
+        <canvas id="gameCanvas"></canvas>
+        
+        <div class="controls">
+            <div></div><div class="btn" id="ctrl-up">↑</div><div></div>
+            <div class="btn" id="ctrl-left">←</div><div class="btn" id="ctrl-down">↓</div><div class="btn" id="ctrl-right">→</div>
+        </div>
+    </div>
+
+    <script>
+        // --- Audio ---
+        let audioCtx;
+        function initAudio() {
+            if (!audioCtx) {
+                audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+            }
+        }
+
+        function playNote(freq, duration, type = 'square', volume = 0.05) {
+            if (!audioCtx) return;
+            try {
+                const osc = audioCtx.createOscillator();
+                const gain = audioCtx.createGain();
+                osc.type = type;
+                osc.frequency.setValueAtTime(freq, audioCtx.currentTime);
+                gain.gain.setValueAtTime(volume, audioCtx.currentTime);
+                gain.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + duration);
+                osc.connect(gain);
+                gain.connect(audioCtx.destination);
+                osc.start();
+                osc.stop(audioCtx.currentTime + duration);
+            } catch(e) {}
+        }
+
+        const scales = [293.66, 311.13, 369.99, 392.00, 440.00, 466.16, 554.37]; 
+        let musicStep = 0;
+        function playBGM() {
+            if (gameState !== 'PLAYING') return;
+            playNote(scales[musicStep % scales.length], 0.2, 'square', 0.03);
+            musicStep++;
+            setTimeout(playBGM, 350); 
+        }
+
+        // --- Config ---
+        const canvas = document.getElementById('gameCanvas');
+        const ctx = canvas.getContext('2d');
+        const TILE_SIZE = 32;
+        const GRID_W = 16; 
+        const GRID_H = 13; 
+        canvas.width = GRID_W * TILE_SIZE;
+        canvas.height = GRID_H * TILE_SIZE;
+
+        let gameState = 'START';
+        let score = 0;
+        let lives = 3;
+        let level = 1;
+        let player = { x: 0, y: 0, targetX: 0, targetY: 0, moving: false };
+        let mummies = [];
+        let grid = []; 
+        let tombs = []; 
+        let footprints = new Set(); 
+        let floatingPoints = [];
+
+        const treasures = ["💎", "🏺", "👑", "📜", "🪙", "🧿", "💍", "🗿"];
+
+        const levelColours = [
+            { tomb: '#854d0e', stroke: '#451a03', path: '#fde047' }, 
+            { tomb: '#1e3a8a', stroke: '#1e1b4b', path: '#60a5fa' }, 
+            { tomb: '#065f46', stroke: '#022c22', path: '#34d399' }  
+        ];
+
+        function initLevel() {
+            footprints.clear();
+            mummies = [];
+            tombs = [];
+            floatingPoints = [];
+            grid = Array(GRID_H).fill().map(() => Array(GRID_W).fill(0));
+
+            for (let ty = 1; ty < GRID_H - 1; ty += 3) {
+                for (let tx = 1; tx < GRID_W - 1; tx += 3) {
+                    if (ty + 2 > GRID_H) continue; 
+                    const tomb = {
+                        x: tx, y: ty,
+                        w: 2, h: 2,
+                        revealed: false,
+                        treasure: treasures[Math.floor(Math.random() * treasures.length)],
+                        type: 'loot' 
+                    };
+                    tombs.push(tomb);
+                    for(let i=0; i<2; i++) {
+                        for(let j=0; j<2; j++) grid[ty+i][tx+j] = 1;
+                    }
+                }
+            }
+
+            let shuffled = [...tombs].sort(() => Math.random() - 0.5);
+            shuffled[0].type = 'key';
+            shuffled[1].type = 'mummy_trap'; 
+
+            player.x = 0; player.y = 0;
+            player.targetX = 0; player.targetY = 0;
+
+            // Adjusted Mummy Spawning Logic
+            // Level 1: 1 mummy, Level 2: 3 mummies, Level 3+: 5 mummies
+            let mummyCount = 1;
+            if (level === 2) mummyCount = 3;
+            else if (level >= 3) mummyCount = 5;
+
+            for(let i=0; i < mummyCount; i++) {
+                mummies.push({
+                    x: (GRID_W-1) * TILE_SIZE,
+                    y: (GRID_H-1) * TILE_SIZE,
+                    targetX: (GRID_W-1) * TILE_SIZE,
+                    targetY: (GRID_H-1) * TILE_SIZE,
+                    speed: 0.6 + (level * 0.1), 
+                    frame: 0
+                });
+            }
+        }
+
+        function checkTombCompletion(tomb) {
+            if (tomb.revealed) return;
+            
+            let complete = true;
+            for (let x = tomb.x - 1; x <= tomb.x + tomb.w; x++) {
+                if (!footprints.has(`${x},${tomb.y - 1}`)) complete = false;
+                if (!footprints.has(`${x},${tomb.y + tomb.h}`)) complete = false;
+            }
+            for (let y = tomb.y - 1; y <= tomb.y + tomb.h; y++) {
+                if (!footprints.has(`${tomb.x - 1},${y}`)) complete = false;
+                if (!footprints.has(`${tomb.x + tomb.w},${y}`)) complete = false;
+            }
+
+            if (complete) {
+                tomb.revealed = true;
+                score += 250;
+                floatingPoints.push({
+                    x: (tomb.x + tomb.w/2) * TILE_SIZE,
+                    y: (tomb.y + tomb.h/2) * TILE_SIZE,
+                    alpha: 1.0,
+                    val: "+250"
+                });
+
+                playNote(600, 0.1, 'sine');
+                
+                if (tomb.type === 'mummy_trap') {
+                    mummies.push({
+                        x: tomb.x * TILE_SIZE,
+                        y: tomb.y * TILE_SIZE,
+                        targetX: tomb.x * TILE_SIZE,
+                        targetY: tomb.y * TILE_SIZE,
+                        speed: 0.8 + (level * 0.05),
+                        frame: 0
+                    });
+                    playNote(110, 0.3, 'sawtooth');
+                }
+                updateUI();
+                checkLevelComplete();
+            }
+        }
+
+        function checkLevelComplete() {
+            const hasKey = tombs.some(t => t.revealed && t.type === 'key');
+            const allRevealed = tombs.every(t => t.revealed);
+            if (hasKey && allRevealed) {
+                showTransitionScreen();
+            }
+        }
+
+        function showTransitionScreen() {
+            gameState = 'TRANSITION';
+            playNote(523, 0.1); playNote(783, 0.3);
+            
+            document.getElementById('overlay-title').innerText = "CONGRATULATIONS!";
+            document.getElementById('overlay-msg').innerHTML = `LEVEL ${level} COMPLETE<br><br>GET READY FOR<br>LEVEL ${level + 1}`;
+            document.getElementById('start-btn').innerText = "NEXT LEVEL";
+            document.getElementById('overlay').classList.remove('hidden');
+        }
+
+        function updateUI() {
+            document.getElementById('score-display').innerText = `SCORE: ${score.toString().padStart(4, '0')}`;
+            document.getElementById('lives-display').innerText = `LIVES: ${lives}`;
+            document.getElementById('level-display').innerText = `LVL: ${level}`;
+        }
+
+        const keys = {};
+        window.onkeydown = (e) => keys[e.code] = true;
+        window.onkeyup = (e) => keys[e.code] = false;
+
+        function handleInput() {
+            if (player.moving) return;
+            let dx = 0, dy = 0;
+            if (keys['ArrowUp'] || keys['KeyW']) dy = -1;
+            else if (keys['ArrowDown'] || keys['KeyS']) dy = 1;
+            else if (keys['ArrowLeft'] || keys['KeyA']) dx = -1;
+            else if (keys['ArrowRight'] || keys['KeyD']) dx = 1;
+
+            if (dx !== 0 || dy !== 0) {
+                const nx = player.x + dx;
+                const ny = player.y + dy;
+                if (nx >= 0 && nx < GRID_W && ny >= 0 && ny < GRID_H && grid[ny][nx] === 0) {
+                    player.targetX = nx;
+                    player.targetY = ny;
+                    player.moving = true;
+                }
+            }
+        }
+
+        function update() {
+            if (gameState !== 'PLAYING') return;
+            handleInput();
+
+            if (player.moving) {
+                const step = 0.08; 
+                if (player.x < player.targetX) player.x = Math.min(player.targetX, player.x + step);
+                else if (player.x > player.targetX) player.x = Math.max(player.targetX, player.x - step);
+                else if (player.y < player.targetY) player.y = Math.min(player.targetY, player.y + step);
+                else if (player.y > player.targetY) player.y = Math.max(player.targetY, player.y - step);
+
+                if (Math.abs(player.x - player.targetX) < 0.01 && Math.abs(player.y - player.targetY) < 0.01) {
+                    player.x = player.targetX;
+                    player.y = player.targetY;
+                    player.moving = false;
+                    footprints.add(`${player.x},${player.y}`);
+                    tombs.forEach(checkTombCompletion);
+                }
+            }
+
+            mummies.forEach(m => {
+                m.frame += 0.05;
+                if (Math.abs(m.x - m.targetX) < 1 && Math.abs(m.y - m.targetY) < 1) {
+                    m.x = m.targetX;
+                    m.y = m.targetY;
+                    
+                    const curX = Math.round(m.x / TILE_SIZE);
+                    const curY = Math.round(m.y / TILE_SIZE);
+                    
+                    const dirs = [[0,1], [0,-1], [1,0], [-1,0]];
+                    const validMoves = dirs.filter(d => {
+                        const nx = curX + d[0];
+                        const ny = curY + d[1];
+                        return nx >= 0 && nx < GRID_W && ny >= 0 && ny < GRID_H && grid[ny][nx] === 0;
+                    });
+
+                    if (validMoves.length > 0) {
+                        let choice;
+                        if (Math.random() < 0.7) {
+                            validMoves.sort((a, b) => {
+                                const distA = Math.hypot((curX + a[0]) - player.x, (curY + a[1]) - player.y);
+                                const distB = Math.hypot((curX + b[0]) - player.x, (curY + b[1]) - player.y);
+                                return distA - distB;
+                            });
+                            choice = validMoves[0];
+                        } else {
+                            choice = validMoves[Math.floor(Math.random() * validMoves.length)];
+                        }
+                        
+                        m.targetX = (curX + choice[0]) * TILE_SIZE;
+                        m.targetY = (curY + choice[1]) * TILE_SIZE;
+                    }
+                }
+                
+                if (m.x < m.targetX) m.x = Math.min(m.targetX, m.x + m.speed);
+                else if (m.x > m.targetX) m.x = Math.max(m.targetX, m.x - m.speed);
+                if (m.y < m.targetY) m.y = Math.min(m.targetY, m.y + m.speed);
+                else if (m.y > m.targetY) m.y = Math.max(m.targetY, m.y - m.speed);
+
+                const dist = Math.hypot(m.x - player.x * TILE_SIZE, m.y - player.y * TILE_SIZE);
+                if (dist < 18) die();
+            });
+
+            floatingPoints.forEach((fp, i) => {
+                fp.y -= 0.5;
+                fp.alpha -= 0.015;
+                if (fp.alpha <= 0) floatingPoints.splice(i, 1);
+            });
+        }
+
+        function die() {
+            lives--;
+            updateUI();
+            playNote(80, 0.4, 'sawtooth');
+            if (lives <= 0) {
+                gameOver();
+            } else {
+                player.x = 0; player.y = 0;
+                player.targetX = 0; player.targetY = 0;
+                player.moving = false;
+                mummies.forEach(m => {
+                    m.x = m.targetX = (GRID_W-1) * TILE_SIZE;
+                    m.y = m.targetY = (GRID_H-1) * TILE_SIZE;
+                });
+            }
+        }
+
+        function gameOver() {
+            gameState = 'OVER';
+            document.getElementById('overlay-title').innerText = "CURSE OF THE PHARAOH";
+            document.getElementById('overlay-msg').innerHTML = `GAME OVER<br>FINAL SCORE: ${score}<br>REACHED LEVEL: ${level}`;
+            document.getElementById('start-btn').innerText = "TRY AGAIN";
+            document.getElementById('overlay').classList.remove('hidden');
+        }
+
+        function drawMummy(ctx, x, y, frame) {
+            const b = Math.sin(frame) * 2;
+            ctx.fillStyle = '#eee'; 
+            ctx.fillRect(x + 6, y + 4 + b, 20, 24);
+            ctx.strokeStyle = '#999';
+            ctx.strokeRect(x + 6, y + 4 + b, 20, 24);
+            ctx.fillStyle = '#f00'; 
+            ctx.fillRect(x + 10, y + 10 + b, 3, 3);
+            ctx.fillRect(x + 19, y + 10 + b, 3, 3);
+        }
+
+        function drawTomb(ctx, t) {
+            const tx = t.x * TILE_SIZE;
+            const ty = t.y * TILE_SIZE;
+            const theme = levelColours[(level - 1) % levelColours.length];
+
+            if (t.revealed) {
+                ctx.fillStyle = '#222'; 
+                ctx.fillRect(tx, ty, t.w * TILE_SIZE, t.h * TILE_SIZE);
+                ctx.strokeStyle = '#444';
+                ctx.strokeRect(tx+2, ty+2, (t.w*TILE_SIZE)-4, (t.h*TILE_SIZE)-4);
+                
+                ctx.fillStyle = '#fff';
+                ctx.font = '24px Arial'; 
+                let icon = t.type === 'key' ? "🔑" : (t.type === 'mummy_trap' ? "💀" : t.treasure);
+                ctx.fillText(icon, tx + 16, ty + 40);
+            } else {
+                ctx.fillStyle = theme.tomb; 
+                ctx.fillRect(tx + 2, ty + 2, t.w * TILE_SIZE - 4, t.h * TILE_SIZE - 4);
+                ctx.strokeStyle = theme.stroke;
+                ctx.lineWidth = 2;
+                ctx.strokeRect(tx + 6, ty + 6, t.w * TILE_SIZE - 12, t.h * TILE_SIZE - 12);
+            }
+        }
+
+        function draw() {
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            const theme = levelColours[(level - 1) % levelColours.length];
+
+            ctx.fillStyle = theme.path;
+            footprints.forEach(c => {
+                const [cx, cy] = c.split(',').map(Number);
+                ctx.fillRect(cx * TILE_SIZE + 12, cy * TILE_SIZE + 12, 8, 8);
+            });
+
+            tombs.forEach(t => drawTomb(ctx, t));
+
+            floatingPoints.forEach(fp => {
+                ctx.fillStyle = `rgba(255, 255, 255, ${fp.alpha})`;
+                ctx.font = '20px "VT323"';
+                ctx.fillText(fp.val, fp.x - 10, fp.y);
+            });
+
+            const fx = player.x * TILE_SIZE;
+            const fy = player.y * TILE_SIZE;
+            ctx.fillStyle = '#fbbf24'; ctx.fillRect(fx + 4, fy + 2, 24, 10); 
+            ctx.fillStyle = '#fef3c7'; ctx.fillRect(fx + 8, fy + 8, 16, 12); 
+            ctx.fillStyle = '#f472b6'; ctx.fillRect(fx + 6, fy + 20, 20, 10); 
+            ctx.fillStyle = '#000'; ctx.fillRect(fx + 10, fy + 12, 3, 3); ctx.fillRect(fx + 19, fy + 12, 3, 3);
+
+            mummies.forEach(m => drawMummy(ctx, m.x, m.y, m.frame));
+        }
+
+        function loop() {
+            if(gameState === 'PLAYING') {
+                update();
+                draw();
+            }
+            requestAnimationFrame(loop);
+        }
+
+        document.getElementById('start-btn').addEventListener('click', () => {
+            initAudio();
+            if (audioCtx.state === 'suspended') audioCtx.resume();
+            
+            document.getElementById('overlay').classList.add('hidden');
+            
+            if(gameState === 'OVER' || gameState === 'START') {
+                score = 0; lives = 3; level = 1;
+                initLevel();
+            } else if (gameState === 'TRANSITION') {
+                level++;
+                score += 1000;
+                initLevel();
+            }
+            
+            gameState = 'PLAYING';
+            updateUI();
+            
+            if (musicStep === 0) playBGM(); 
+        });
+
+        const bind = (id, k) => {
+            const b = document.getElementById(id);
+            const press = (e) => { e.preventDefault(); keys[k] = true; };
+            const release = (e) => { e.preventDefault(); keys[k] = false; };
+            b.addEventListener('mousedown', press);
+            b.addEventListener('mouseup', release);
+            b.addEventListener('touchstart', press);
+            b.addEventListener('touchend', release);
+        };
+        bind('ctrl-up', 'ArrowUp'); bind('ctrl-down', 'ArrowDown');
+        bind('ctrl-left', 'ArrowLeft'); bind('ctrl-right', 'ArrowRight');
+
+        loop();
+    </script>
+</body>
+</html>
+
